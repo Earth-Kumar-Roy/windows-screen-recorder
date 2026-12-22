@@ -36,5 +36,3 @@ python recorder.py
 ## Output
 
 Recorded `.mp4` files are saved in the **same directory as `recorder.py`** (for example, `rec_YYYYMMDD_HHMMSS_ffffff.mp4`).
-
-```
