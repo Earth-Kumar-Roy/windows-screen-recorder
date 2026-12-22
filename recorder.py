@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -16,6 +17,14 @@ import win32gui
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 RATE = 48000  # mono s16le
+WDA_NONE = 0x00
+WDA_EXCLUDEFROMCAPTURE = 0x11
+LWA_COLORKEY = 0x01
+HWND_TOPMOST = -1
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 
 
 def enable_dpi_awareness():
@@ -72,6 +81,68 @@ def mic_command(name):
     return [FFMPEG, "-v", "error", "-f", "dshow", "-audio_buffer_size", "50",
             "-i", f"audio={name}", "-ac", "1", "-ar", str(RATE),
             "-f", "s16le", "-flush_packets", "1", "pipe:1"]
+
+
+def _top_hwnd(widget):
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetAncestor(widget.winfo_id(), 2)
+    return hwnd or widget.winfo_id()
+
+
+def _hex_to_colorref(hex_color: str) -> int:
+    hex_color = hex_color.lstrip("#")
+    r = int(hex_color[0:2], 16)
+    g = int(hex_color[2:4], 16)
+    b = int(hex_color[4:6], 16)
+    return (b << 16) | (g << 8) | r
+
+
+def _set_display_affinity(widget, affinity):
+    try:
+        hwnd = _top_hwnd(widget)
+        ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, affinity)
+    except Exception:
+        pass
+
+
+def _apply_click_through_styles(widget, exclude_from_capture: bool = False, key_hex: str | None = None):
+    try:
+        hwnd = _top_hwnd(widget)
+        user32 = ctypes.windll.user32
+
+        is_64 = sys.maxsize > 2**32
+        get_long = user32.GetWindowLongPtrW if is_64 else user32.GetWindowLongW
+        set_long = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+
+        if is_64:
+            get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            get_long.restype = ctypes.c_ssize_t
+            set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+            set_long.restype = ctypes.c_ssize_t
+
+        ex = get_long(hwnd, win32con.GWL_EXSTYLE)
+        new_ex = (
+            ex
+            | win32con.WS_EX_TRANSPARENT
+            | win32con.WS_EX_NOACTIVATE
+            | win32con.WS_EX_TOPMOST
+        )
+        if key_hex:
+            new_ex |= win32con.WS_EX_LAYERED
+        set_long(hwnd, win32con.GWL_EXSTYLE, new_ex)
+
+        if key_hex:
+            user32.SetLayeredWindowAttributes(hwnd, _hex_to_colorref(key_hex), 0, LWA_COLORKEY)
+
+        user32.SetWindowPos(
+            hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+
+        affinity = WDA_EXCLUDEFROMCAPTURE if exclude_from_capture else WDA_NONE
+        user32.SetWindowDisplayAffinity(hwnd, affinity)
+    except Exception:
+        pass
 
 
 class Clock:
@@ -369,53 +440,100 @@ def make_region(x1, y1, x2, y2):
 
 
 class RegionBorder:
-    """Click-through yellow dotted outline around the selected capture region."""
+    """Click-through yellow dashed border with a transparent background."""
+
+    COLOR = "#facc15"
+    KEY = "#010203"
+    THICKNESS = 4
+    DASH_ON = 8
+    DASH_GAP = 6
+    EXCLUDE_FROM_CAPTURE = False
 
     def __init__(self, parent):
-        self.win = tk.Toplevel(parent)
-        self.win.overrideredirect(True)
-        self.win.attributes("-topmost", True)
-        self.win.withdraw()
-        self.canvas = tk.Canvas(self.win, highlightthickness=0, bd=0, bg="#ff00ff")
-        self.canvas.pack(fill=tk.BOTH, expand=True)
-        try:
-            self.win.wm_attributes("-transparentcolor", "#ff00ff")
-        except Exception:
-            pass
-        self.win.after(50, self._make_click_through)
+        self.parent = parent
+        self.strips = []
+        for _ in range(4):
+            win = tk.Toplevel(parent)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            try:
+                win.wm_attributes("-transparentcolor", self.KEY)
+            except Exception:
+                pass
+            win.withdraw()
+            canvas = tk.Canvas(win, highlightthickness=0, bd=0, bg=self.KEY)
+            canvas.pack(fill=tk.BOTH, expand=True)
+            self.strips.append((win, canvas))
+        self._last_region = None
 
-    def _make_click_through(self):
+    def _place_strip(self, win, canvas, x, y, w, h, horizontal):
+        w = max(2, int(w))
+        h = max(2, int(h))
+        win.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
+        canvas.delete("all")
+        canvas.configure(bg=self.KEY)
+        step = self.DASH_ON + self.DASH_GAP
+        if horizontal:
+            pos = 0
+            while pos < w:
+                canvas.create_rectangle(
+                    pos, 0, min(w, pos + self.DASH_ON), h,
+                    fill=self.COLOR, outline=self.COLOR,
+                )
+                pos += step
+        else:
+            pos = 0
+            while pos < h:
+                canvas.create_rectangle(
+                    0, pos, w, min(h, pos + self.DASH_ON),
+                    fill=self.COLOR, outline=self.COLOR,
+                )
+                pos += step
+        win.deiconify()
+        win.lift()
+        win.update_idletasks()
         try:
-            hwnd = ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2)
-            ex = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
-            win32gui.SetWindowLong(
-                hwnd, win32con.GWL_EXSTYLE,
-                ex | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT | win32con.WS_EX_NOACTIVATE,
-            )
+            win.wm_attributes("-transparentcolor", self.KEY)
         except Exception:
             pass
+        _apply_click_through_styles(
+            win,
+            exclude_from_capture=self.EXCLUDE_FROM_CAPTURE,
+            key_hex=self.KEY,
+        )
 
     def show(self, region):
-        pad = 3
-        x, y = region["left"] - pad, region["top"] - pad
-        w, h = region["width"] + pad * 2, region["height"] + pad * 2
-        self.win.geometry(f"{w}x{h}+{x}+{y}")
-        self.canvas.delete("all")
-        self.canvas.create_rectangle(
-            pad, pad, w - pad, h - pad,
-            outline="#facc15", width=2, dash=(4, 4),
-        )
-        self.win.deiconify()
-        self.win.lift()
+        self._last_region = dict(region)
+        t = self.THICKNESS
+        left = region["left"]
+        top = region["top"]
+        w = region["width"]
+        h = region["height"]
+
+        top_win, top_c = self.strips[0]
+        bot_win, bot_c = self.strips[1]
+        left_win, left_c = self.strips[2]
+        right_win, right_c = self.strips[3]
+
+        self._place_strip(top_win, top_c, left - t, top - t, w + t * 2, t, True)
+        self._place_strip(bot_win, bot_c, left - t, top + h, w + t * 2, t, True)
+        self._place_strip(left_win, left_c, left - t, top, t, h, False)
+        self._place_strip(right_win, right_c, left + w, top, t, h, False)
 
     def hide(self):
-        self.win.withdraw()
+        for win, _ in self.strips:
+            try:
+                win.withdraw()
+            except Exception:
+                pass
 
     def destroy(self):
-        try:
-            self.win.destroy()
-        except Exception:
-            pass
+        for win, _ in self.strips:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+        self.strips.clear()
 
 
 class RegionSelector:
@@ -493,12 +611,8 @@ class RecorderBar:
         return b
 
     def allow_capture(self):
-        """Ensure WDA_NONE (0x00) so the bar is never blacked out."""
-        try:
-            user32 = ctypes.windll.user32
-            user32.SetWindowDisplayAffinity(user32.GetAncestor(self.root.winfo_id(), 2), 0x00)
-        except Exception:
-            pass
+        """Ensure WDA_NONE (0x00) on the toolbar so it is never blacked out."""
+        _set_display_affinity(self.root, WDA_NONE)
 
     def toggle_area(self):
         if self.session or self.busy:
@@ -554,6 +668,8 @@ class RecorderBar:
             print(f"[Recorder] Start failed: {exc}", flush=True)
             self.dot.config(fg="#f97316")
             return
+        if self.region:
+            self.border.show(self.region)
         if self.audio_on and not mic:
             self.session.warning = "No microphone found; video only"
         for b in (self.btn_rec, self.btn_area, self.btn_audio):
